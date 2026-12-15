@@ -1823,6 +1823,12 @@ function initWebAudio() {
     eqCompressor.connect(analyserNode);
     analyserNode.connect(audioCtx.destination);
 
+    audioCtx.addEventListener('statechange', () => {
+      if (audioCtx && audioCtx.state === 'suspended' && state.playing && !userRequestedPause) {
+        audioCtx.resume().catch(() => {});
+      }
+    });
+
     // Apply stored Bass & Vocal gains
     applyBandGains(state.eqBass, state.eqVocal, state.eqTreble, state.eqPreset, false);
     startVisualizerLoop();
@@ -3861,10 +3867,85 @@ function updateProgress(current, duration) {
   if (fpb) fpb.style.width = percent;
 }
 
+// ==========================================
+// Native Mobile Background Audio & MediaSession Bridge
+// ==========================================
+let userRequestedPause = false;
+
+function updateMediaSession(track, isPlaying) {
+  if (!track) return;
+  if ('mediaSession' in navigator) {
+    try {
+      const artUrl = track.artwork || 'icon-192.png';
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title || 'TuneUs Music',
+        artist: track.artist || 'Unknown Artist',
+        album: track.movie || 'Lucky App',
+        artwork: [
+          { src: artUrl, sizes: '192x192', type: 'image/png' },
+          { src: artUrl, sizes: '512x512', type: 'image/png' }
+        ]
+      });
+      navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+    } catch (_) {}
+  }
+}
+
+function syncNativeBackgroundService(track, isPlaying) {
+  if (!track) {
+    try {
+      if (window.NativeAudioBridge && window.NativeAudioBridge.stopForegroundService) {
+        window.NativeAudioBridge.stopForegroundService();
+      }
+      if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundAudio) {
+        window.Capacitor.Plugins.BackgroundAudio.stop().catch(() => {});
+      }
+    } catch (_) {}
+    return;
+  }
+  const title = track.title || 'Lucky App';
+  const artist = track.artist || 'Playing';
+  try {
+    if (window.NativeAudioBridge && window.NativeAudioBridge.startForegroundService) {
+      window.NativeAudioBridge.startForegroundService(title, artist, !!isPlaying);
+    }
+    if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundAudio) {
+      window.Capacitor.Plugins.BackgroundAudio.start({ title, artist, isPlaying: !!isPlaying }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+window.handleRemoteMediaAction = function(action) {
+  if (action === 'play') resumePlayback();
+  else if (action === 'pause') pausePlayback();
+  else if (action === 'next') nextTrack();
+  else if (action === 'prev') prevTrack();
+  else if (action === 'stop') stopAll();
+};
+
+if ('mediaSession' in navigator) {
+  try {
+    navigator.mediaSession.setActionHandler('play', () => resumePlayback());
+    navigator.mediaSession.setActionHandler('pause', () => pausePlayback());
+    navigator.mediaSession.setActionHandler('previoustrack', () => prevTrack());
+    navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack());
+    navigator.mediaSession.setActionHandler('seekto', (details) => {
+      if (details.seekTime !== undefined && audio.duration) {
+        seekTo(details.seekTime / audio.duration);
+      }
+    });
+  } catch (_) {}
+}
+
 // Stop all playback cleanly
 function stopAll() {
+  userRequestedPause = true;
   audio.pause();
   state.playing = false;
+  if ('mediaSession' in navigator) {
+    try { navigator.mediaSession.playbackState = 'none'; } catch (_) {}
+  }
+  syncNativeBackgroundService(null, false);
 }
 
 function getStreamProxyUrl(rawUrl) {
@@ -3897,6 +3978,7 @@ function preloadNextTrack() {
 // Play specified track with instant 0ms visual response & high-speed audio pipeline
 function playTrack(track, forceModal = null) {
   if (!track) return;
+  userRequestedPause = false;
   state.current = track;
   state.playing = true;
   state.buffering = true;
@@ -3908,6 +3990,9 @@ function playTrack(track, forceModal = null) {
   if (audioCtx && audioCtx.state === 'suspended') {
     audioCtx.resume().catch(() => {});
   }
+
+  updateMediaSession(track, true);
+  syncNativeBackgroundService(track, true);
 
   const src = trackSource(track);
   if (src) {
@@ -3931,6 +4016,8 @@ function playTrack(track, forceModal = null) {
           syncPlayState();
           startVisualizerLoop();
           preloadNextTrack();
+          updateMediaSession(track, true);
+          syncNativeBackgroundService(track, true);
         }
       }).catch((err) => {
         if (err && err.name === 'AbortError') {
@@ -3948,6 +4035,8 @@ function playTrack(track, forceModal = null) {
               syncPlayState();
               startVisualizerLoop();
               preloadNextTrack();
+              updateMediaSession(track, true);
+              syncNativeBackgroundService(track, true);
             }).catch(() => {});
           }
         }
@@ -3968,9 +4057,12 @@ function playTrack(track, forceModal = null) {
 
 function pausePlayback() {
   if (!state.current) return;
+  userRequestedPause = true;
   audio.pause();
   state.playing = false;
   syncPlayState();
+  updateMediaSession(state.current, false);
+  syncNativeBackgroundService(state.current, false);
 }
 
 function resumePlayback() {
@@ -3979,12 +4071,16 @@ function resumePlayback() {
     if (list.length) playTrack(list[0]);
     return;
   }
+  userRequestedPause = false;
   initWebAudio();
   if (audioCtx && audioCtx.state === 'suspended') {
     audioCtx.resume().catch(() => {});
   }
 
   const track = state.current;
+  updateMediaSession(track, true);
+  syncNativeBackgroundService(track, true);
+
   const src = trackSource(track);
   if (src) {
     if (!audio.getAttribute('src')) {
@@ -3999,6 +4095,8 @@ function resumePlayback() {
       syncPlayState();
       startVisualizerLoop();
       preloadNextTrack();
+      updateMediaSession(track, true);
+      syncNativeBackgroundService(track, true);
     }).catch(() => {
       playTrack(track);
     });
@@ -5552,11 +5650,14 @@ window.cycleRepeat = cycleRepeat;
   });
   audio.addEventListener('playing', () => {
     if (state.current) {
+      userRequestedPause = false;
       state.playing = true;
       state.buffering = false;
       syncPlayState();
       startVisualizerLoop();
       preloadNextTrack();
+      updateMediaSession(state.current, true);
+      syncNativeBackgroundService(state.current, true);
     }
   });
   audio.addEventListener('waiting', () => {
@@ -5566,17 +5667,52 @@ window.cycleRepeat = cycleRepeat;
     }
   });
   audio.addEventListener('canplay', () => {
-    if (state.playing && audio.paused) {
+    if (state.playing && audio.paused && !userRequestedPause) {
       audio.play().catch(() => {});
     }
   });
   audio.addEventListener('pause', () => {
     if (!state.buffering) {
-      state.playing = false;
-      syncPlayState();
+      if (userRequestedPause) {
+        state.playing = false;
+        syncPlayState();
+        updateMediaSession(state.current, false);
+        syncNativeBackgroundService(state.current, false);
+      } else if (state.playing) {
+        // System background or transient OS interruption - auto resume immediately
+        audio.play().catch(() => {});
+      }
     }
   });
   audio.addEventListener('ended', handleEnded);
+  audio.addEventListener('stalled', () => {
+    if (state.playing && !userRequestedPause && audio.paused) {
+      audio.play().catch(() => {});
+    }
+  });
+
+  // Watchdog & Page Visibility Listeners to prevent playback from stalling when switching apps
+  document.addEventListener('visibilitychange', () => {
+    if (state.playing && !userRequestedPause) {
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      if (audio.paused && !state.buffering) {
+        audio.play().catch(() => {});
+      }
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    if (state.playing && !userRequestedPause) {
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      if (audio.paused && !state.buffering) {
+        audio.play().catch(() => {});
+      }
+    }
+  });
   audio.addEventListener('error', () => {
     const curSrc = audio.src || '';
     if (curSrc && curSrc.startsWith('http') && !curSrc.includes('/api/stream') && !curSrc.startsWith('blob:')) {
